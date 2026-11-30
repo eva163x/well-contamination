@@ -1,0 +1,14 @@
+---
+title: "STA325 final project scratch"
+format: pdf
+editor: visual
+---
+
+# Final Project
+
+## Data
+
+```{r}
+wells <- read.table("https://sites.stat.columbia.edu/gelman/arm/examples/arsenic/wells.dat", header = TRUE)
+head(wells)
+```
