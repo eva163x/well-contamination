@@ -4,11 +4,319 @@ format: pdf
 editor: visual
 ---
 
-# Final Project
+# Final Project: Chicago food inspections
 
 ## Data
 
 ```{r}
-wells <- read.table("https://sites.stat.columbia.edu/gelman/arm/examples/arsenic/wells.dat", header = TRUE)
-head(wells)
+#| label: setup
+#| message: false
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
 ```
+
+### Source
+
+We use two tables from the City of Chicago's `food-inspections-evaluation` repository:
+
+-   `23_food_insp_features.Rds`: one row per routine ("canvass") inspection, Sept 2011 – Dec 2014, with what the inspector found and what the previous visit found.
+-   `24_bus_features.Rds`: the same inspections, row for row, matched to the business license active that day (license type and age).
+
+We keep **Retail Food Establishment** licenses only, which drops day cares, hospitals, taverns, etc.
+
+```{r}
+#| label: load
+insp <- readRDS("data/23_food_insp_features.Rds")
+bus  <- readRDS("data/24_bus_features.Rds")
+stopifnot(identical(insp$Inspection_ID, bus$Inspection_ID))
+
+raw <- insp |>
+  left_join(bus |> select(Inspection_ID, LICENSE_DESCRIPTION, ageAtInspection),
+            by = "Inspection_ID") |>
+  filter(LICENSE_DESCRIPTION == "Retail Food Establishment")
+
+raw |> summarise(inspections = n(), licenses = n_distinct(License),
+                 critical = sum(criticalCount > 0))
+```
+
+This matches the proposal: 23,567 inspections of 10,578 licenses, 3,460 with a critical violation.
+
+The city's "previous visit" columns are taken from the same license's previous routine inspection in this file. Because the file starts in Sept 2011, a **first record** means "first visit we can see," not "never inspected." For first records the city fills the time gap with a **placeholder of 2 years**.
+
+### Cleaning
+
+```{r}
+#| label: clean
+food <- raw |>
+  arrange(License, Inspection_Date, Inspection_ID) |>
+  distinct(License, Inspection_Date, .keep_all = TRUE) |>
+  mutate(
+    critical          = as.integer(criticalCount > 0),
+    no_history        = as.integer(firstRecord == 1),
+    prior_critical    = as.integer(pastCritical > 0),
+    months_since_last = if_else(no_history == 1, NA_real_, timeSinceLast * 12),
+    license_age       = pmax(ageAtInspection, 0),
+    facility = case_when(Facility_Type == "Restaurant"    ~ "Restaurant",
+                         Facility_Type == "Grocery Store" ~ "Grocery store",
+                         TRUE ~ "Other") |>
+               factor(levels = c("Restaurant", "Grocery store", "Other")),
+    risk = factor(Risk, levels = c("Risk 3 (Low)", "Risk 2 (Medium)", "Risk 1 (High)"),
+                  labels = c("Low", "Medium", "High")),
+    history = case_when(no_history == 1 ~ "No recorded history",
+                        prior_critical == 1 ~ "Prior critical finding",
+                        TRUE ~ "Prior visit, no critical") |>
+              factor(levels = c("Prior critical finding", "Prior visit, no critical",
+                                "No recorded history"))
+  )
+nrow(food)
+```
+
+-   **Duplicates:** 16 same-day duplicate records are dropped, leaving 23,551.
+-   **Outcome:** $Y_i = \mathbb{1}\{\text{criticalCount}_i > 0\}$, meaning at least one critical violation on the visit.
+-   **Time gap:** set to `NA` for first records, so the 2-year placeholder isn't read as a real gap. These rows are kept and identified by `no_history`.
+-   **License age:** 29 slightly negative values (renewal dated after the visit) are set to 0.
+-   **Facility:** small categories (under 6% of rows combined) are merged into "Other."
+
+The only `NA`s in the data are the ones we created in `months_since_last`.
+
+### Training, validation and test periods
+
+```{r}
+#| label: split
+food <- food |>
+  mutate(split = case_when(
+    Inspection_Date < as.Date("2012-09-01") ~ "burn-in",
+    Inspection_Date < as.Date("2014-01-01") ~ "train",
+    Inspection_Date < as.Date("2014-07-01") ~ "valid",
+    TRUE ~ "test") |>
+    factor(levels = c("burn-in", "train", "valid", "test")))
+
+food |> group_by(split) |>
+  summarise(n = n(), pct_no_history = mean(no_history), pct_critical = mean(critical))
+```
+
+```{r}
+#| label: fig-first-records
+#| fig-cap: "Share of inspections with no earlier visit in the file, by quarter."
+#| fig-height: 3
+by_q <- food |>
+  mutate(quarter = as.Date(cut(Inspection_Date, "quarter"))) |>
+  group_by(quarter) |>
+  summarise(pct_critical = mean(critical), pct_no_history = mean(no_history))
+
+periods <- tibble(
+  start = as.Date(c("2011-07-01", "2012-09-01", "2014-01-01", "2014-07-01")),
+  end   = as.Date(c("2012-09-01", "2014-01-01", "2014-07-01", "2014-12-31")),
+  label = c("Burn-in", "Train", "Validate", "Test"))
+
+ggplot(by_q, aes(quarter, pct_no_history)) +
+  geom_rect(data = periods, aes(xmin = start, xmax = end, ymin = -Inf, ymax = Inf, fill = label),
+            inherit.aes = FALSE, alpha = 0.25, show.legend = FALSE) +
+  geom_text(data = periods, aes(x = start + (end - start) / 2, y = 1.08, label = label),
+            inherit.aes = FALSE, size = 3) +
+  geom_line() + geom_point() +
+  scale_fill_manual(values = c("grey60", "#9ecae1", "#fdd0a2", "#a1d99b")) +
+  scale_y_continuous(labels = percent, limits = c(0, 1.12), breaks = seq(0, 1, 0.25)) +
+  labs(x = NULL, y = "No earlier visit") +
+  theme_minimal()
+```
+
+We split by date so the model is always judged on later inspections than it learned from. The first year is **not used for fitting**: nearly every place looks "new" then only because the file just started. By 2014, the no-history share levels off at about 17%.
+
+### The outcome
+
+```{r}
+#| label: fig-outcome
+#| fig-cap: "Share of routine inspections with a critical violation, by quarter."
+#| fig-height: 2.6
+ggplot(by_q, aes(quarter, pct_critical)) +
+  geom_hline(yintercept = mean(food$critical), linetype = "dashed", colour = "grey50") +
+  geom_line(colour = "firebrick") + geom_point(colour = "firebrick") +
+  scale_y_continuous(labels = percent, limits = c(0, 0.25)) +
+  labs(x = NULL, y = "Critical violation") +
+  theme_minimal()
+```
+
+About 15% of inspections find a critical violation (dashed line). The rate stays between 10% and 19%, with a dip every Oct–Dec.
+
+### The predictors
+
+| Predictor               | Variable            | What it means                                                         |
+|-------------------------|---------------------|-----------------------------------------------------------------------|
+| Facility type           | `facility`          | Restaurant, grocery store, or other                                   |
+| Risk category           | `risk`              | City's rating of how risky the food handling is (Low / Medium / High) |
+| License age             | `license_age`       | Years since the business was first licensed                           |
+| Previous failure        | `pastFail`          | 1 if the previous inspection was a fail                               |
+| Previous critical count | `pastCritical`      | Critical violations at the previous visit                             |
+| Previous serious count  | `pastSerious`       | Serious violations at the previous visit                              |
+| Previous minor count    | `pastMinor`         | Minor violations at the previous visit                                |
+| Time since last visit   | `months_since_last` | Months since the previous inspection (`NA` if none)                   |
+| No history              | `no_history`        | 1 if there's no earlier visit in the file                             |
+
+### Distributions of numeric predictors
+
+```{r}
+#| label: fig-hist
+#| fig-cap: "Distributions of the numeric predictors (inspections with a previous visit only for the past-visit variables)."
+#| fig-height: 4
+past_only <- function(d) d |>
+  mutate(across(c(pastCritical, pastSerious, pastMinor),
+                ~ if_else(no_history == 1, NA_real_, .x)))
+
+num_long <- food |>
+  past_only() |>
+  select(license_age, months_since_last, pastCritical, pastSerious, pastMinor) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  filter(!is.na(value))
+
+ggplot(num_long, aes(value)) +
+  geom_histogram(bins = 25, fill = "grey60", colour = "white") +
+  facet_wrap(~ variable, scales = "free", ncol = 3) +
+  labs(x = NULL, y = "Inspections") +
+  theme_minimal()
+```
+
+-   **License age** has two humps, with a pile-up at 10–12 years. That's a data artifact: the city's license records mostly start in 2002, so any business licensed before then looks about 10–12 years old by 2013–14. Treat license age as "at least" this old, not exact.
+-   **Months since last visit** peaks around 9–12 months, so most places get about one routine visit a year. The spike at 24 is gaps capped at 2 years.
+-   **Past counts** are right-skewed. Among places with a previous visit, 86% had no critical violation then, and minor counts are mostly 2–6. A few large counts (up to 15 minor) sit in a long tail.
+
+### Is each predictor's relationship with the outcome linear?
+
+A logistic regression assumes each numeric predictor has a straight-line effect on the log-odds. To check, we group each predictor into bins and plot the critical rate in each bin. A curve or a jump suggests a straight line won't fit.
+
+```{r}
+#| label: fig-nonlinear
+#| fig-cap: "Critical-violation rate across bins of each numeric predictor, with 95% intervals (past counts: places with a previous visit only). Dashed line = overall rate."
+#| fig-height: 4.2
+rate_by <- function(data, x, breaks, name) {
+  data |>
+    filter(!is.na({{ x }})) |>
+    mutate(bin = cut({{ x }}, breaks, include.lowest = TRUE, right = FALSE)) |>
+    group_by(bin) |>
+    summarise(n = n(), p = mean(critical)) |>
+    mutate(se = sqrt(p * (1 - p) / n), variable = name)
+}
+
+hist_food <- past_only(food)
+bins <- bind_rows(
+  rate_by(food, license_age, c(0, 1, 2, 4, 6, 8, 10, 13, 19), "License age (years)"),
+  rate_by(food, months_since_last, c(0, 6, 9, 12, 15, 18, 25), "Months since last visit"),
+  rate_by(hist_food, pastCritical, c(0, 1, 2, 3, Inf), "Previous critical count"),
+  rate_by(hist_food, pastSerious, c(0, 1, 2, 3, Inf), "Previous serious count"),
+  rate_by(hist_food, pastMinor, c(0, 2, 4, 6, 8, Inf), "Previous minor count")
+)
+
+bins <- bins |>
+  mutate(key = factor(paste(variable, bin), levels = unique(paste(variable, bin))))
+
+ggplot(bins, aes(key, p, group = 1)) +
+  geom_hline(yintercept = mean(food$critical), linetype = "dashed", colour = "grey50") +
+  geom_line() + geom_point() +
+  geom_errorbar(aes(ymin = p - 1.96 * se, ymax = p + 1.96 * se), width = 0.2) +
+  facet_wrap(~ variable, scales = "free_x", ncol = 3) +
+  scale_x_discrete(labels = function(x) sub("^.* ", "", x)) +
+  scale_y_continuous(labels = percent) +
+  labs(x = NULL, y = "Critical violation") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7))
+```
+
+The 95% intervals use $\hat p \pm 1.96\sqrt{\hat p(1-\hat p)/n}$.
+
+-   **License age:** nearly flat (about 14–17% in every bin). A weak predictor; a straight line is fine.
+-   **Months since last visit:** lower within 6 months of a visit (12%), about 15–16% from 6 to 18 months, then slightly down. This bend is why we test a spline instead of a straight line.
+-   **Previous critical count:** rises steadily, from 13% at 0 to 35% at 3 or more. The strongest numeric predictor.
+-   **Previous serious and minor counts:** also rise steadily, flattening at the top. Capping the counts (e.g. serious at 3, minor at 8) keeps a few extreme values from driving the slope.
+
+### Categorical predictors
+
+```{r}
+#| label: fig-categorical
+#| fig-cap: "Critical-violation rate by each categorical predictor, with 95% intervals."
+#| fig-height: 3.6
+cat_rates <- bind_rows(
+  food |> group_by(level = as.character(risk)) |> summarise(n = n(), p = mean(critical)) |>
+    mutate(variable = "Risk category"),
+  food |> group_by(level = as.character(facility)) |> summarise(n = n(), p = mean(critical)) |>
+    mutate(variable = "Facility type"),
+  food |> group_by(level = if_else(pastFail == 1, "Failed", "Did not fail")) |>
+    summarise(n = n(), p = mean(critical)) |> mutate(variable = "Previous inspection"),
+  food |> group_by(level = as.character(history)) |> summarise(n = n(), p = mean(critical)) |>
+    mutate(variable = "History")
+) |>
+  mutate(se = sqrt(p * (1 - p) / n))
+
+ggplot(cat_rates, aes(p, reorder(level, p))) +
+  geom_vline(xintercept = mean(food$critical), linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(aes(xmin = p - 1.96 * se, xmax = p + 1.96 * se), height = 0.2) +
+  geom_point(size = 2) +
+  facet_wrap(~ variable, scales = "free_y", ncol = 2) +
+  scale_x_continuous(labels = percent) +
+  labs(x = "Critical violation", y = NULL) +
+  theme_minimal()
+```
+
+-   **Risk:** High-risk places have the highest rate (16%), compared with 11% for Medium and 9% for Low. The city's rating carries real signal.
+-   **Facility:** restaurants and grocery stores are similar (about 15%); "Other" is a bit lower.
+-   **Previous inspection failed:** 19% vs. 14%.
+-   **History:** a prior critical finding raises the rate to about 23%, compared with 13% after a clean visit. Places with no history sit near the average (15%). This is the clearest single signal in the data.
+
+### Does the effect of time depend on the previous finding?
+
+```{r}
+#| label: fig-interaction
+#| fig-cap: "Critical-violation rate by months since the previous visit, split by whether that visit found a critical violation."
+#| fig-height: 3
+inter <- food |>
+  filter(no_history == 0) |>
+  mutate(bin = cut(months_since_last, c(0, 6, 9, 12, 15, 18, 25),
+                   include.lowest = TRUE, right = FALSE),
+         prior = if_else(prior_critical == 1, "Previous visit: critical",
+                         "Previous visit: no critical")) |>
+  group_by(prior, bin) |>
+  summarise(n = n(), p = mean(critical), .groups = "drop")
+
+ggplot(inter, aes(bin, p, colour = prior, group = prior)) +
+  geom_line() + geom_point(aes(size = n)) +
+  scale_size_area(max_size = 4, guide = "none") +
+  scale_y_continuous(labels = percent) +
+  labs(x = "Months since previous visit", y = "Critical violation", colour = NULL) +
+  theme_minimal() + theme(legend.position = "top")
+```
+
+After a clean visit, the rate stays flat at about 11–14% however long it's been. After a critical finding, it **rises with time**, from about 18% within 6 months to 25–27% at 12–18 months. So the time effect depends on what the last visit found. This motivates the spline-by-prior-finding interaction in the model.
+
+### Correlation among predictors
+
+```{r}
+#| label: cor
+food |>
+  filter(no_history == 0) |>
+  select(license_age, pastFail, pastCritical, pastSerious, pastMinor) |>
+  cor() |> round(2)
+```
+
+Most correlations are weak (under 0.25). The exception is `pastFail` and `pastSerious` (about 0.74): serious violations largely decide whether a visit fails. Using both makes their separate coefficients less precise, so interpret them together. For prediction this isn't a problem.
+
+### Save
+
+```{r}
+#| label: save
+food_clean <- food |>
+  select(Inspection_ID, License, DBA_Name, Inspection_Date, split,
+         critical, criticalCount, facility, risk, license_age,
+         pastFail, pastCritical, pastSerious, pastMinor,
+         prior_critical, no_history, history, months_since_last, timeSinceLast)
+
+saveRDS(food_clean, "data/food_clean.rds")
+write.csv(food_clean, "data/food_clean.csv", row.names = FALSE)
+```
+
+### Notes for modeling and scheduling
+
+-   Fit on `split == "train"`, compare models on `valid`, and use `test` once at the end.
+-   For time, use `m0 = coalesce(months_since_last, 0)` together with `no_history`, e.g. `critical ~ ns(m0, 3) * prior_critical + no_history + ...`. Don't use raw `timeSinceLast` for first records, because it's the placeholder.
+-   "Longest waiting first": every no-history place ties at the 2-year placeholder, so decide up front where they go in the queue.
+-   "Previous critical first": over 90% of rows have no prior critical finding, so the tie-break rule fills most of the 100 slots.
